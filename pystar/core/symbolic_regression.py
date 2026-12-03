@@ -46,6 +46,7 @@ class SymbolicRegressionModel(pyo.ConcreteModel):
         constant_bounds: tuple = (-100, 100),
         eps: float = 1e-4,
         model_type: str = "bigm",
+        operands_eval: str = "fgs",
         **kwds,
     ):
         super().__init__(*args, **kwds)
@@ -53,6 +54,16 @@ class SymbolicRegressionModel(pyo.ConcreteModel):
         # Perform input data checks
         if tree_depth < 2:
             raise ValueError(f"tree_depth must be >= 2. Received {tree_depth}.")
+
+        # Value-defining constraints of the operands: fgs (Fardis, Gooty and Sahinidis, default),
+        # klb (Kim, Leyffer and Balaprakash, 2023) or cs (Cozad and Sahinidis, 2018)
+        if operands_eval not in ("fgs", "klb", "cs"):
+            raise ValueError(f"operands_eval: {operands_eval} is not recognized.")
+        if operands_eval != "fgs" and model_type != "bigm":
+            raise ValueError(
+                "operands_eval klb and cs are supported only with model_type bigm."
+            )
+        self.operands_eval = operands_eval
 
         # Check if the received operators are supported or not
         if operators is None:
@@ -222,20 +233,20 @@ class SymbolicRegressionModel(pyo.ConcreteModel):
                 blk.select_operator[n, op] for op in self.binary_operators_set
             )
 
-        # Set constant value to zero, if constant operator is not selected
+        # Set constant value to zero, if constant operator is not selected (fgs). With klb
+        # and cs, the constant is only bounded
+        cst_bin_var = {
+            n: (self.select_operator[n, "cst"] if self.operands_eval == "fgs" else 1)
+            for n in self.nodes_set
+        }
+
         @self.Constraint(self.nodes_set)
         def constant_lb_con(blk, n):
-            return (
-                blk.constant_bounds["lb"] * blk.select_operator[n, "cst"]
-                <= blk.constant_val[n]
-            )
+            return blk.constant_bounds["lb"] * cst_bin_var[n] <= blk.constant_val[n]
 
         @self.Constraint(self.nodes_set)
         def constant_ub_con(blk, n):
-            return (
-                blk.constant_val[n]
-                <= blk.constant_bounds["ub"] * blk.select_operator[n, "cst"]
-            )
+            return blk.constant_val[n] <= blk.constant_bounds["ub"] * cst_bin_var[n]
 
         # The variables and constraints in this block help in avoiding solutions
         # where the constant values are near-zero.

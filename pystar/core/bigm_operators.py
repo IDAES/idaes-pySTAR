@@ -529,25 +529,111 @@ class BigmSampleBlockData(BlockData):
         # Value defining constraints for operands
         data = srm.input_data_ref.loc[args[0]]
 
-        @self.Constraint(srm.nodes_set)
-        def value_upper_bound_constraint(blk, n):
-            return blk.val_node[n] <= srm.constant_val[n] + sum(
-                data[op] * srm.select_operator[n, op]
-                for op in srm.operands_set
-                if op != "cst"
-            ) + srm.var_bounds["ub"] * sum(
-                srm.select_operator[n, op] for op in srm.operators_set
-            )
+        if srm.operands_eval == "fgs":
+            # Fardis, Gooty and Sahinidis: c_n is 0 if no constant is selected at node n
+            @self.Constraint(srm.nodes_set)
+            def value_upper_bound_constraint(blk, n):
+                return blk.val_node[n] <= srm.constant_val[n] + sum(
+                    data[op] * srm.select_operator[n, op]
+                    for op in srm.operands_set
+                    if op != "cst"
+                ) + srm.var_bounds["ub"] * sum(
+                    srm.select_operator[n, op] for op in srm.operators_set
+                )
 
-        @self.Constraint(srm.nodes_set)
-        def value_lower_bound_constraint(blk, n):
-            return blk.val_node[n] >= srm.constant_val[n] + sum(
-                data[op] * srm.select_operator[n, op]
-                for op in srm.operands_set
-                if op != "cst"
-            ) + srm.var_bounds["lb"] * sum(
-                srm.select_operator[n, op] for op in srm.operators_set
-            )
+            @self.Constraint(srm.nodes_set)
+            def value_lower_bound_constraint(blk, n):
+                return blk.val_node[n] >= srm.constant_val[n] + sum(
+                    data[op] * srm.select_operator[n, op]
+                    for op in srm.operands_set
+                    if op != "cst"
+                ) + srm.var_bounds["lb"] * sum(
+                    srm.select_operator[n, op] for op in srm.operators_set
+                )
+
+        if srm.operands_eval == "klb":
+            # Kim, Leyffer and Balaprakash (2023): one pair of constraints for all predictors,
+            # in which the binary variable of the constant also multiplies the bounds
+            @self.Constraint(srm.nodes_set)
+            def value_upper_bound_constraint(blk, n):
+                return blk.val_node[n] <= sum(
+                    data[op] * srm.select_operator[n, op]
+                    for op in srm.operands_set
+                    if op != "cst"
+                ) + srm.var_bounds["ub"] * sum(
+                    srm.select_operator[n, op] for op in [*srm.operators_set, "cst"]
+                )
+
+            @self.Constraint(srm.nodes_set)
+            def value_lower_bound_constraint(blk, n):
+                return blk.val_node[n] >= sum(
+                    data[op] * srm.select_operator[n, op]
+                    for op in srm.operands_set
+                    if op != "cst"
+                ) + srm.var_bounds["lb"] * sum(
+                    srm.select_operator[n, op] for op in [*srm.operators_set, "cst"]
+                )
+
+            # v_n = c_n if the constant is selected (c_n is unconstrained otherwise)
+            @self.Constraint(srm.nodes_set)
+            def constant_upper_bound_constraint(blk, n):
+                bigm = srm.var_bounds["ub"] - srm.constant_bounds["lb"]
+                return blk.val_node[n] - srm.constant_val[n] <= bigm * (
+                    1 - srm.select_operator[n, "cst"]
+                )
+
+            @self.Constraint(srm.nodes_set)
+            def constant_lower_bound_constraint(blk, n):
+                bigm = srm.var_bounds["lb"] - srm.constant_bounds["ub"]
+                return blk.val_node[n] - srm.constant_val[n] >= bigm * (
+                    1 - srm.select_operator[n, "cst"]
+                )
+
+        if srm.operands_eval == "cs":
+            # Cozad and Sahinidis (2018): v_n = 0 at inactive nodes
+            @self.Constraint(srm.nodes_set)
+            def value_upper_bound_constraint(blk, n):
+                return blk.val_node[n] <= srm.var_bounds["ub"] * sum(
+                    srm.select_operator[n, op] for op in srm.collective_operator_set
+                )
+
+            @self.Constraint(srm.nodes_set)
+            def value_lower_bound_constraint(blk, n):
+                return blk.val_node[n] >= srm.var_bounds["lb"] * sum(
+                    srm.select_operator[n, op] for op in srm.collective_operator_set
+                )
+
+            # v_n = x_j if predictor x_j is selected (one big-M pair per predictor)
+            predictors = [op for op in srm.operands_set if op != "cst"]
+
+            @self.Constraint(srm.nodes_set, predictors)
+            def predictor_upper_bound_constraint(blk, n, op):
+                bigm = srm.var_bounds["ub"] - data[op]
+                return blk.val_node[n] - data[op] <= bigm * (
+                    1 - srm.select_operator[n, op]
+                )
+
+            @self.Constraint(srm.nodes_set, predictors)
+            def predictor_lower_bound_constraint(blk, n, op):
+                bigm = srm.var_bounds["lb"] - data[op]
+                return blk.val_node[n] - data[op] >= bigm * (
+                    1 - srm.select_operator[n, op]
+                )
+
+            # v_n = c_n if the constant is selected (c_n is unconstrained otherwise)
+            @self.Constraint(srm.nodes_set)
+            def constant_upper_bound_constraint(blk, n):
+                bigm = srm.var_bounds["ub"] - srm.constant_bounds["lb"]
+                return blk.val_node[n] - srm.constant_val[n] <= bigm * (
+                    1 - srm.select_operator[n, "cst"]
+                )
+
+            @self.Constraint(srm.nodes_set)
+            def constant_lower_bound_constraint(blk, n):
+                bigm = srm.var_bounds["lb"] - srm.constant_bounds["ub"]
+                return blk.val_node[n] - srm.constant_val[n] >= bigm * (
+                    1 - srm.select_operator[n, "cst"]
+                )
 
         for op in srm.operators_set:
             # Get binary variables corresponding to the opeartor
