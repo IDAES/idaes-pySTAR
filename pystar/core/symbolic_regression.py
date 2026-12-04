@@ -47,6 +47,7 @@ class SymbolicRegressionModel(pyo.ConcreteModel):
         eps: float = 1e-4,
         model_type: str = "bigm",
         operands_eval: str = "fgs",
+        tree_topology: str = "fgs",
         **kwds,
     ):
         super().__init__(*args, **kwds)
@@ -64,6 +65,13 @@ class SymbolicRegressionModel(pyo.ConcreteModel):
                 "operands_eval klb and cs are supported only with model_type bigm."
             )
         self.operands_eval = operands_eval
+
+        # Tree-defining constraints: fgs (Fardis, Gooty and Sahinidis, default), klb (Kim,
+        # Leyffer and Balaprakash, 2023) or cs (Cozad and Sahinidis, 2018). klb and cs have no
+        # node activation variables delta_n, so select_node is the expression sum_o y[n, o]
+        if tree_topology not in ("fgs", "klb", "cs"):
+            raise ValueError(f"tree_topology: {tree_topology} is not recognized.")
+        self.tree_topology = tree_topology
 
         # Check if the received operators are supported or not
         if operators is None:
@@ -184,13 +192,14 @@ class SymbolicRegressionModel(pyo.ConcreteModel):
         """Builds constraints that return a valid expression tree"""
         # Define variables
         # pylint: disable = attribute-defined-outside-init, not-an-iterable
-        self.select_node = Var(
-            self.nodes_set,
-            domain=pyo.Binary,
-            doc="If 1, an operator/operator is assigned to the node",
-        )
+        if self.tree_topology == "fgs":
+            self.select_node = Var(
+                self.nodes_set,
+                domain=pyo.Binary,
+                doc="If 1, an operator/operator is assigned to the node",
+            )
 
-        self.select_node[1].fix(1)  # Ensure that the root node is active
+            self.select_node[1].fix(1)  # Ensure that the root node is active
 
         self.select_operator = Var(
             self.nodes_set,
@@ -211,27 +220,112 @@ class SymbolicRegressionModel(pyo.ConcreteModel):
             self.select_operator[2 * n + 1, "cst"].fix(0)
 
         # Begin constructing essential constraints
-        # If a node is active, then either an operator or an operand
-        # must be chosen
-        @self.Constraint(self.nodes_set)
-        def active_node_active_operator(blk, n):
-            return blk.select_node[n] == sum(
-                blk.select_operator[n, op] for op in self.collective_operator_set
-            )
+        if self.tree_topology == "fgs":
+            # Fardis, Gooty and Sahinidis
+            # If a node is active, then either an operator or an operand
+            # must be chosen
+            @self.Constraint(self.nodes_set)
+            def active_node_active_operator(blk, n):
+                return blk.select_node[n] == sum(
+                    blk.select_operator[n, op] for op in self.collective_operator_set
+                )
 
-        # If a binary or unary operator is chosen, then right child must be present
-        @self.Constraint(self.non_terminal_nodes_set)
-        def right_child_presence(blk, n):
-            return blk.select_node[2 * n + 1] == sum(
-                blk.select_operator[n, op] for op in self.operators_set
-            )
+            # If a binary or unary operator is chosen, then right child must be present
+            @self.Constraint(self.non_terminal_nodes_set)
+            def right_child_presence(blk, n):
+                return blk.select_node[2 * n + 1] == sum(
+                    blk.select_operator[n, op] for op in self.operators_set
+                )
 
-        # If a binary operator is chosen, then left child must be present
-        @self.Constraint(self.non_terminal_nodes_set)
-        def left_child_presence(blk, n):
-            return blk.select_node[2 * n] == sum(
-                blk.select_operator[n, op] for op in self.binary_operators_set
-            )
+            # If a binary operator is chosen, then left child must be present
+            @self.Constraint(self.non_terminal_nodes_set)
+            def left_child_presence(blk, n):
+                return blk.select_node[2 * n] == sum(
+                    blk.select_operator[n, op] for op in self.binary_operators_set
+                )
+
+        if self.tree_topology == "klb":
+            # Kim, Leyffer and Balaprakash (2023), without the constraint that the tree has at
+            # least one predictor. A node is active if an operator or operand is chosen
+            @self.Expression(self.nodes_set)
+            def select_node(blk, n):
+                return sum(
+                    blk.select_operator[n, op] for op in self.collective_operator_set
+                )
+
+            # At most one operator or operand at each node, and exactly one at the root node
+            # (the root node is active)
+            @self.Constraint(self.nodes_set)
+            def active_node_active_operator(blk, n):
+                if n == 1:
+                    return blk.select_node[n] == 1
+                return blk.select_node[n] <= 1
+
+            # The right child is active if and only if a binary or unary operator is chosen
+            @self.Constraint(self.non_terminal_nodes_set)
+            def right_child_presence(blk, n):
+                return blk.select_node[2 * n + 1] == sum(
+                    blk.select_operator[n, op] for op in self.operators_set
+                )
+
+            # The left child is active if and only if a binary operator is chosen
+            @self.Constraint(self.non_terminal_nodes_set)
+            def left_child_presence(blk, n):
+                return blk.select_node[2 * n] == sum(
+                    blk.select_operator[n, op] for op in self.binary_operators_set
+                )
+
+        if self.tree_topology == "cs":
+            # Cozad and Sahinidis (2018), without the constraint that the tree has at least one
+            # predictor. A node is active if an operator or operand is chosen
+            @self.Expression(self.nodes_set)
+            def select_node(blk, n):
+                return sum(
+                    blk.select_operator[n, op] for op in self.collective_operator_set
+                )
+
+            # At most one operator or operand at each node (CS.1d), and exactly one at the root
+            # node (the root node is active)
+            @self.Constraint(self.nodes_set)
+            def active_node_active_operator(blk, n):
+                if n == 1:
+                    return blk.select_node[n] == 1
+                return blk.select_node[n] <= 1
+
+            # If a binary or unary operator is chosen, then the right child is active (CS.1e)
+            @self.Constraint(self.non_terminal_nodes_set)
+            def right_child_presence(blk, n):
+                return (
+                    sum(blk.select_operator[n, op] for op in self.operators_set)
+                    <= blk.select_node[2 * n + 1]
+                )
+
+            # If a binary operator is chosen, then the left child is active (CS.1f)
+            @self.Constraint(self.non_terminal_nodes_set)
+            def left_child_presence(blk, n):
+                return (
+                    sum(blk.select_operator[n, op] for op in self.binary_operators_set)
+                    <= blk.select_node[2 * n]
+                )
+
+            # If an operand is chosen, then the right child is inactive (CS.1h)
+            @self.Constraint(self.non_terminal_nodes_set)
+            def right_child_absence(blk, n):
+                return (
+                    sum(blk.select_operator[n, op] for op in self.operands_set)
+                    <= 1 - blk.select_node[2 * n + 1]
+                )
+
+            # If a unary operator or an operand is chosen, then the left child is inactive (CS.1g)
+            @self.Constraint(self.non_terminal_nodes_set)
+            def left_child_absence(blk, n):
+                return (
+                    sum(
+                        blk.select_operator[n, op]
+                        for op in self.unary_operators_set | self.operands_set
+                    )
+                    <= 1 - blk.select_node[2 * n]
+                )
 
         # Set constant value to zero, if constant operator is not selected (fgs). With klb
         # and cs, the constant is only bounded
@@ -1072,12 +1166,14 @@ class SymbolicRegressionModel(pyo.ConcreteModel):
 
     def relax_integrality_constraints(self):
         """Relaxes integrality requirement on all binary variables"""
-        self.select_node.domain = pyo.UnitInterval
+        if self.tree_topology == "fgs":  # klb and cs have no variables select_node
+            self.select_node.domain = pyo.UnitInterval
         self.select_operator.domain = pyo.UnitInterval
 
     def add_integrality_constraints(self):
         """Adds integrality requirement on node and operator variables"""
-        self.select_node.domain = pyo.Binary
+        if self.tree_topology == "fgs":  # klb and cs have no variables select_node
+            self.select_node.domain = pyo.Binary
         self.select_operator.domain = pyo.Binary
 
     def relax_nonconvex_constraints(self):
