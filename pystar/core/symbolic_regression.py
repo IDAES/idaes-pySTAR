@@ -49,6 +49,7 @@ class SymbolicRegressionModel(pyo.ConcreteModel):
         operands_eval: str = "fgs",
         tree_topology: str = "fgs",
         constant_rules: str = "fgs",
+        exp_log_eval: str = "fgs",
         **kwds,
     ):
         super().__init__(*args, **kwds)
@@ -80,6 +81,15 @@ class SymbolicRegressionModel(pyo.ConcreteModel):
         if constant_rules not in ("fgs", "klb", "cs", "none"):
             raise ValueError(f"constant_rules: {constant_rules} is not recognized.")
         self.constant_rules = constant_rules
+
+        # Value-defining constraints of exp and log: fgs (Fardis, Gooty and Sahinidis, default)
+        # or cs_klb (Cozad and Sahinidis, 2018, same in the code of Kim, Leyffer and
+        # Balaprakash, 2023)
+        if exp_log_eval not in ("fgs", "cs_klb"):
+            raise ValueError(f"exp_log_eval: {exp_log_eval} is not recognized.")
+        if exp_log_eval != "fgs" and model_type != "bigm":
+            raise ValueError("exp_log_eval cs_klb is supported only with model_type bigm.")
+        self.exp_log_eval = exp_log_eval
 
         # Check if the received operators are supported or not
         if operators is None:

@@ -464,6 +464,64 @@ class LogOperatorData(BaseOperatorData):
         return pyo.log(right_child)
 
 
+@declare_custom_block("ExpCsKlbOperator", rule="build")
+class ExpCsKlbOperatorData(BaseOperatorData):
+    """Exponential operator as in Cozad and Sahinidis (2018) and the code of
+    Kim, Leyffer and Balaprakash (2023)"""
+
+    def build(self, *args, val_node: pyo.Var, op_bin_var: dict):
+        srm = self.symbolic_regression_model
+        vlb, vub = srm.var_bounds["lb"], srm.var_bounds["ub"]
+
+        @self.Constraint(srm.non_terminal_nodes_set)
+        def upper_bound_constraint(_, n):
+            return val_node[n] - pyo.exp(val_node[2 * n + 1]) <= vub * (
+                1 - op_bin_var[n]
+            )
+
+        @self.Constraint(srm.non_terminal_nodes_set)
+        def lower_bound_constraint(_, n):
+            return val_node[n] - pyo.exp(val_node[2 * n + 1]) >= (
+                vlb - pyo.exp(vub)
+            ) * (1 - op_bin_var[n])
+
+    def construct_convex_relaxation(self):
+        raise NotImplementedError()
+
+    @staticmethod
+    def compute_node_value(_, right_child):
+        return pyo.exp(right_child)
+
+
+@declare_custom_block("LogCsKlbOperator", rule="build")
+class LogCsKlbOperatorData(BaseOperatorData):
+    """Logarithm operator as in Cozad and Sahinidis (2018) and the code of
+    Kim, Leyffer and Balaprakash (2023)"""
+
+    def build(self, *args, val_node: pyo.Var, op_bin_var: dict):
+        srm = self.symbolic_regression_model
+        vlb, vub = srm.var_bounds["lb"], srm.var_bounds["ub"]
+
+        @self.Constraint(srm.non_terminal_nodes_set)
+        def upper_bound_constraint(_, n):
+            return pyo.exp(val_node[n]) - val_node[2 * n + 1] <= (
+                pyo.exp(vub) - vlb
+            ) * (1 - op_bin_var[n])
+
+        @self.Constraint(srm.non_terminal_nodes_set)
+        def lower_bound_constraint(_, n):
+            return pyo.exp(val_node[n]) - val_node[2 * n + 1] >= -vub * (
+                1 - op_bin_var[n]
+            )
+
+    def construct_convex_relaxation(self):
+        raise NotImplementedError()
+
+    @staticmethod
+    def compute_node_value(_, right_child):
+        return pyo.log(right_child)
+
+
 @declare_custom_block("SquareOperator", rule="build")
 class SquareOperatorData(BaseOperatorData):
     """Adds constraints for the square operator"""
@@ -640,10 +698,18 @@ class BigmSampleBlockData(BlockData):
             # and save them in a dictionary. Here, the keys are node
             # numbers and the values are Var objects.
             op_bin_vars = {n: srm.select_operator[n, op] for n in srm.nodes_set}
+            op_block = BIGM_OPERATORS[op]
+
+            if srm.exp_log_eval == "cs_klb" and op == "exp":
+                op_block = ExpCsKlbOperator
+
+            if srm.exp_log_eval == "cs_klb" and op == "log":
+                op_block = LogCsKlbOperator
+
             setattr(
                 self,
                 op + "_operator",
-                BIGM_OPERATORS[op](val_node=self.val_node, op_bin_var=op_bin_vars),
+                op_block(val_node=self.val_node, op_bin_var=op_bin_vars),
             )
 
         self.residual = pyo.Var(doc="Residual value for the sample")
