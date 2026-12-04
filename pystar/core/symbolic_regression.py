@@ -48,6 +48,7 @@ class SymbolicRegressionModel(pyo.ConcreteModel):
         model_type: str = "bigm",
         operands_eval: str = "fgs",
         tree_topology: str = "fgs",
+        constant_rules: str = "fgs",
         **kwds,
     ):
         super().__init__(*args, **kwds)
@@ -72,6 +73,13 @@ class SymbolicRegressionModel(pyo.ConcreteModel):
         if tree_topology not in ("fgs", "klb", "cs"):
             raise ValueError(f"tree_topology: {tree_topology} is not recognized.")
         self.tree_topology = tree_topology
+
+        # Constraints that remove redundant manipulations of constants: fgs (Fardis, Gooty and
+        # Sahinidis, default), klb (Kim, Leyffer and Balaprakash, 2023), cs (Cozad and
+        # Sahinidis, 2018) or none
+        if constant_rules not in ("fgs", "klb", "cs", "none"):
+            raise ValueError(f"constant_rules: {constant_rules} is not recognized.")
+        self.constant_rules = constant_rules
 
         # Check if the received operators are supported or not
         if operators is None:
@@ -214,10 +222,56 @@ class SymbolicRegressionModel(pyo.ConcreteModel):
             for op in self.operators_set:
                 self.select_operator[n, op].fix(0)
 
-        # Constant must only be present in the left node (i.e., even-numbered nodes) or root node
-        LOGGER.info("Fixing select_operator[2 n + 1, cst] variables to zero.")
-        for n in self.non_terminal_nodes_set:
-            self.select_operator[2 * n + 1, "cst"].fix(0)
+        if self.constant_rules == "fgs":
+            # Fardis, Gooty and Sahinidis: constant must only be present in the left node
+            # (i.e., even-numbered nodes) or root node
+            LOGGER.info("Fixing select_operator[2 n + 1, cst] variables to zero.")
+            for n in self.non_terminal_nodes_set:
+                self.select_operator[2 * n + 1, "cst"].fix(0)
+
+        if self.constant_rules in ("klb", "cs"):
+            # Kim, Leyffer and Balaprakash (2023), also applied to the Cozad and
+            # Sahinidis (2018) rules in their code: no operation of two constants
+            @self.Constraint(self.non_terminal_nodes_set)
+            def constant_rule_siblings(blk, n):
+                return (
+                    blk.select_operator[2 * n, "cst"]
+                    + blk.select_operator[2 * n + 1, "cst"]
+                    <= 1
+                )
+
+        if self.constant_rules == "klb":
+            # Kim, Leyffer and Balaprakash (2023)
+            # A constant at a right child only if the parent is sum or mult
+            @self.Constraint(self.non_terminal_nodes_set)
+            def constant_rule_right_child(blk, n):
+                return blk.select_operator[2 * n + 1, "cst"] <= sum(
+                    blk.select_operator[n, op]
+                    for op in ("sum", "mult")
+                    if op in self.binary_operators_set
+                )
+
+        if self.constant_rules == "cs":
+            # Cozad and Sahinidis (2018), as in the code of Kim, Leyffer and Balaprakash (2023)
+            # No unary operation of a constant
+            @self.Constraint(self.non_terminal_nodes_set)
+            def constant_rule_unary(blk, n):
+                return (
+                    blk.select_operator[2 * n + 1, "cst"]
+                    + sum(blk.select_operator[n, op] for op in self.unary_operators_set)
+                    <= 1
+                )
+
+            # No x - cst and no x / cst
+            @self.Constraint(
+                self.non_terminal_nodes_set,
+                [op for op in ("diff", "div") if op in self.binary_operators_set],
+            )
+            def constant_rule_right_child(blk, n, op):
+                return (
+                    blk.select_operator[2 * n + 1, "cst"] + blk.select_operator[n, op]
+                    <= 1
+                )
 
         # Begin constructing essential constraints
         if self.tree_topology == "fgs":
