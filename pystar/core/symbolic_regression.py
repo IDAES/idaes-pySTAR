@@ -46,10 +46,11 @@ class SymbolicRegressionModel(pyo.ConcreteModel):
         constant_bounds: tuple = (-100, 100),
         eps: float = 1e-4,
         model_type: str = "bigm",
-        operands_eval: str = "fgs",
-        tree_topology: str = "fgs",
-        constant_rules: str = "fgs",
-        exp_log_eval: str = "fgs",
+        mdl_version: str = "fgs",
+        operands_eval: Optional[str] = None,
+        tree_topology: Optional[str] = None,
+        constant_rules: Optional[str] = None,
+        exp_log_eval: Optional[str] = None,
         **kwds,
     ):
         super().__init__(*args, **kwds)
@@ -57,6 +58,36 @@ class SymbolicRegressionModel(pyo.ConcreteModel):
         # Perform input data checks
         if tree_depth < 2:
             raise ValueError(f"tree_depth must be >= 2. Received {tree_depth}.")
+
+        # All modeling options of one formulation: fgs (Fardis, Gooty and Sahinidis, default), klb
+        # (Kim, Leyffer and Balaprakash, 2023) or cs (Cozad and Sahinidis, 2018). With fgs, the
+        # individual options below, if given, replace those of fgs (e.g. for ablations); with klb
+        # and cs they cannot be given. Cuts are not included (add_klb_cuts, add_cs_cuts)
+        if mdl_version not in ("fgs", "klb", "cs"):
+            raise ValueError(f"mdl_version: {mdl_version} is not recognized.")
+
+        if mdl_version == "fgs":
+            operands_eval = operands_eval or "fgs"
+            tree_topology = tree_topology or "fgs"
+            constant_rules = constant_rules or "fgs"
+            exp_log_eval = exp_log_eval or "fgs"
+
+        if mdl_version in ("klb", "cs"):
+            modeling_options = {
+                "operands_eval": operands_eval,
+                "tree_topology": tree_topology,
+                "constant_rules": constant_rules,
+                "exp_log_eval": exp_log_eval,
+            }
+            given = [key for key, val in modeling_options.items() if val is not None]
+            if given:
+                raise ValueError(
+                    f"mdl_version {mdl_version} sets all modeling options, so {given} "
+                    "cannot also be given."
+                )
+            operands_eval = tree_topology = constant_rules = mdl_version
+            exp_log_eval = "cs_klb"
+        self.mdl_version = mdl_version
 
         # Value-defining constraints of the operands: fgs (Fardis, Gooty and Sahinidis, default),
         # klb (Kim, Leyffer and Balaprakash, 2023) or cs (Cozad and Sahinidis, 2018)
@@ -1050,6 +1081,91 @@ class SymbolicRegressionModel(pyo.ConcreteModel):
 
         self.samples[sample_name].add_symmetry_breaking_cuts(
             use_unit_bound=use_unit_bound
+        )
+
+    def add_klb_cuts(
+        self,
+        use_unit_bound: bool = True,
+        redundancy: bool = True,
+        symmetry: bool = True,
+        version: str = "klb",
+    ):
+        """
+        Adds the optional constraints of Kim, Leyffer and Balaprakash (2023) unchanged, as in their
+        code (MINLP.jl, formulation Imp): redundancy=True and symmetry=True is their Imp-F, only
+        redundancy Imp-R, only symmetry Imp-S. Their constant rules, also part of Imp-R, are the
+        option constant_rules="klb" of the model. Their constraints have right-hand side 1, so
+        use_unit_bound must be True.
+        version="cs": the optional constraints of Cozad and Sahinidis (2018) in the code of Kim,
+        Leyffer and Balaprakash (formulation Coz), i.e. the same without the associativity
+        constraints (constant rules: constant_rules="cs"). Also add_cs_cuts.
+        """
+        if not use_unit_bound:
+            raise ValueError("The cuts of Kim, Leyffer and Balaprakash (2023) have rhs 1.")
+        if version not in ("klb", "cs"):
+            raise ValueError(f"version: {version} is not recognized.")
+
+        if redundancy:
+            # No exp(log(x)) and no log(exp(x))
+            if {"exp", "log"}.issubset(self.unary_operators_set):
+
+                @self.Constraint(self.pre_non_terminal_nodes_set)
+                def klb_redundant_exp_log(blk, n):
+                    return (
+                        blk.select_operator[n, "exp"]
+                        + blk.select_operator[2 * n + 1, "log"]
+                        <= 1
+                    )
+
+                @self.Constraint(self.pre_non_terminal_nodes_set)
+                def klb_redundant_log_exp(blk, n):
+                    return (
+                        blk.select_operator[n, "log"]
+                        + blk.select_operator[2 * n + 1, "exp"]
+                        <= 1
+                    )
+
+        if redundancy and version == "klb":
+            # Associativity: no A + (C - B) (kept: A - (B - C)) and no A * (C / B) (kept: A / (B / C))
+            assoc_pairs = [
+                pair
+                for pair in [("sum", "diff"), ("mult", "div")]
+                if set(pair).issubset(self.binary_operators_set)
+            ]
+
+            @self.Constraint(self.pre_non_terminal_nodes_set, assoc_pairs)
+            def klb_redundant_associative_operations(blk, n, op_1, op_2):
+                return (
+                    blk.select_operator[n, op_1] + blk.select_operator[2 * n + 1, op_2]
+                    <= 1
+                )
+
+        if symmetry:
+            # Left child >= right child of + and * at the first data point
+            if self.model_type != "bigm":
+                raise ValueError("add_klb_cuts with symmetry is supported only with model_type bigm.")
+            val_node = self.samples[self.input_data_ref.iloc[0].name].val_node
+            vlb, vub = self.var_bounds["lb"], self.var_bounds["ub"]
+            symmetric_operators = [
+                op for op in ["sum", "mult"] if op in self.binary_operators_set
+            ]
+
+            @self.Constraint(self.non_terminal_nodes_set)
+            def klb_symmetry_breaking(blk, n):
+                return val_node[2 * n] - val_node[2 * n + 1] >= (vlb - vub) * (
+                    1 - sum(blk.select_operator[n, op] for op in symmetric_operators)
+                )
+
+    def add_cs_cuts(
+        self, use_unit_bound: bool = True, redundancy: bool = True, symmetry: bool = True
+    ):
+        """Optional constraints of Cozad and Sahinidis (2018) as in the code of Kim, Leyffer and
+        Balaprakash (2023): add_klb_cuts with version="cs" (Coz-F, Coz-R, Coz-S)"""
+        self.add_klb_cuts(
+            use_unit_bound=use_unit_bound,
+            redundancy=redundancy,
+            symmetry=symmetry,
+            version="cs",
         )
 
     def add_implication_cuts(self, use_unit_bound: bool = False):
