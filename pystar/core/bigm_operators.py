@@ -744,8 +744,10 @@ class BigmSampleBlockData(BlockData):
         """Compares the node values obtained from the model and manual calculation"""
         srm = self.symbolic_regression_model
         data = srm.input_data_ref.loc[self.index()]
+        # The constant counts only if it is selected: with operands_eval klb and cs, c_n is free
+        # at the nodes without a constant (with fgs, it is zero there)
         true_value = {
-            n: srm.constant_val[n].value
+            n: srm.constant_val[n].value * srm.select_operator[n, "cst"].value
             + sum(
                 data[op] * srm.select_operator[n, op].value
                 for op in srm.operands_set
