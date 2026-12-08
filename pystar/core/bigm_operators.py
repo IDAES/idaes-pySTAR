@@ -464,6 +464,64 @@ class LogOperatorData(BaseOperatorData):
         return pyo.log(right_child)
 
 
+@declare_custom_block("ExpCsKlbOperator", rule="build")
+class ExpCsKlbOperatorData(BaseOperatorData):
+    """Exponential operator as in Cozad and Sahinidis (2018) and the code of
+    Kim, Leyffer and Balaprakash (2023)"""
+
+    def build(self, *args, val_node: pyo.Var, op_bin_var: dict):
+        srm = self.symbolic_regression_model
+        vlb, vub = srm.var_bounds["lb"], srm.var_bounds["ub"]
+
+        @self.Constraint(srm.non_terminal_nodes_set)
+        def upper_bound_constraint(_, n):
+            return val_node[n] - pyo.exp(val_node[2 * n + 1]) <= vub * (
+                1 - op_bin_var[n]
+            )
+
+        @self.Constraint(srm.non_terminal_nodes_set)
+        def lower_bound_constraint(_, n):
+            return val_node[n] - pyo.exp(val_node[2 * n + 1]) >= (
+                vlb - pyo.exp(vub)
+            ) * (1 - op_bin_var[n])
+
+    def construct_convex_relaxation(self):
+        raise NotImplementedError()
+
+    @staticmethod
+    def compute_node_value(_, right_child):
+        return pyo.exp(right_child)
+
+
+@declare_custom_block("LogCsKlbOperator", rule="build")
+class LogCsKlbOperatorData(BaseOperatorData):
+    """Logarithm operator as in Cozad and Sahinidis (2018) and the code of
+    Kim, Leyffer and Balaprakash (2023)"""
+
+    def build(self, *args, val_node: pyo.Var, op_bin_var: dict):
+        srm = self.symbolic_regression_model
+        vlb, vub = srm.var_bounds["lb"], srm.var_bounds["ub"]
+
+        @self.Constraint(srm.non_terminal_nodes_set)
+        def upper_bound_constraint(_, n):
+            return pyo.exp(val_node[n]) - val_node[2 * n + 1] <= (
+                pyo.exp(vub) - vlb
+            ) * (1 - op_bin_var[n])
+
+        @self.Constraint(srm.non_terminal_nodes_set)
+        def lower_bound_constraint(_, n):
+            return pyo.exp(val_node[n]) - val_node[2 * n + 1] >= -vub * (
+                1 - op_bin_var[n]
+            )
+
+    def construct_convex_relaxation(self):
+        raise NotImplementedError()
+
+    @staticmethod
+    def compute_node_value(_, right_child):
+        return pyo.log(right_child)
+
+
 @declare_custom_block("SquareOperator", rule="build")
 class SquareOperatorData(BaseOperatorData):
     """Adds constraints for the square operator"""
@@ -529,35 +587,129 @@ class BigmSampleBlockData(BlockData):
         # Value defining constraints for operands
         data = srm.input_data_ref.loc[args[0]]
 
-        @self.Constraint(srm.nodes_set)
-        def value_upper_bound_constraint(blk, n):
-            return blk.val_node[n] <= srm.constant_val[n] + sum(
-                data[op] * srm.select_operator[n, op]
-                for op in srm.operands_set
-                if op != "cst"
-            ) + srm.var_bounds["ub"] * sum(
-                srm.select_operator[n, op] for op in srm.operators_set
-            )
+        if srm.operands_eval == "fgs":
+            # Fardis, Gooty and Sahinidis: c_n is 0 if no constant is selected at node n
+            @self.Constraint(srm.nodes_set)
+            def value_upper_bound_constraint(blk, n):
+                return blk.val_node[n] <= srm.constant_val[n] + sum(
+                    data[op] * srm.select_operator[n, op]
+                    for op in srm.operands_set
+                    if op != "cst"
+                ) + srm.var_bounds["ub"] * sum(
+                    srm.select_operator[n, op] for op in srm.operators_set
+                )
 
-        @self.Constraint(srm.nodes_set)
-        def value_lower_bound_constraint(blk, n):
-            return blk.val_node[n] >= srm.constant_val[n] + sum(
-                data[op] * srm.select_operator[n, op]
-                for op in srm.operands_set
-                if op != "cst"
-            ) + srm.var_bounds["lb"] * sum(
-                srm.select_operator[n, op] for op in srm.operators_set
-            )
+            @self.Constraint(srm.nodes_set)
+            def value_lower_bound_constraint(blk, n):
+                return blk.val_node[n] >= srm.constant_val[n] + sum(
+                    data[op] * srm.select_operator[n, op]
+                    for op in srm.operands_set
+                    if op != "cst"
+                ) + srm.var_bounds["lb"] * sum(
+                    srm.select_operator[n, op] for op in srm.operators_set
+                )
+
+        if srm.operands_eval == "klb":
+            # Kim, Leyffer and Balaprakash (2023): one pair of constraints for all predictors,
+            # in which the binary variable of the constant also multiplies the bounds
+            @self.Constraint(srm.nodes_set)
+            def value_upper_bound_constraint(blk, n):
+                return blk.val_node[n] <= sum(
+                    data[op] * srm.select_operator[n, op]
+                    for op in srm.operands_set
+                    if op != "cst"
+                ) + srm.var_bounds["ub"] * sum(
+                    srm.select_operator[n, op] for op in [*srm.operators_set, "cst"]
+                )
+
+            @self.Constraint(srm.nodes_set)
+            def value_lower_bound_constraint(blk, n):
+                return blk.val_node[n] >= sum(
+                    data[op] * srm.select_operator[n, op]
+                    for op in srm.operands_set
+                    if op != "cst"
+                ) + srm.var_bounds["lb"] * sum(
+                    srm.select_operator[n, op] for op in [*srm.operators_set, "cst"]
+                )
+
+            # v_n = c_n if the constant is selected (c_n is unconstrained otherwise)
+            @self.Constraint(srm.nodes_set)
+            def constant_upper_bound_constraint(blk, n):
+                bigm = srm.var_bounds["ub"] - srm.constant_bounds["lb"]
+                return blk.val_node[n] - srm.constant_val[n] <= bigm * (
+                    1 - srm.select_operator[n, "cst"]
+                )
+
+            @self.Constraint(srm.nodes_set)
+            def constant_lower_bound_constraint(blk, n):
+                bigm = srm.var_bounds["lb"] - srm.constant_bounds["ub"]
+                return blk.val_node[n] - srm.constant_val[n] >= bigm * (
+                    1 - srm.select_operator[n, "cst"]
+                )
+
+        if srm.operands_eval == "cs":
+            # Cozad and Sahinidis (2018): v_n = 0 at inactive nodes
+            @self.Constraint(srm.nodes_set)
+            def value_upper_bound_constraint(blk, n):
+                return blk.val_node[n] <= srm.var_bounds["ub"] * sum(
+                    srm.select_operator[n, op] for op in srm.collective_operator_set
+                )
+
+            @self.Constraint(srm.nodes_set)
+            def value_lower_bound_constraint(blk, n):
+                return blk.val_node[n] >= srm.var_bounds["lb"] * sum(
+                    srm.select_operator[n, op] for op in srm.collective_operator_set
+                )
+
+            # v_n = x_j if predictor x_j is selected (one big-M pair per predictor)
+            predictors = [op for op in srm.operands_set if op != "cst"]
+
+            @self.Constraint(srm.nodes_set, predictors)
+            def predictor_upper_bound_constraint(blk, n, op):
+                bigm = srm.var_bounds["ub"] - data[op]
+                return blk.val_node[n] - data[op] <= bigm * (
+                    1 - srm.select_operator[n, op]
+                )
+
+            @self.Constraint(srm.nodes_set, predictors)
+            def predictor_lower_bound_constraint(blk, n, op):
+                bigm = srm.var_bounds["lb"] - data[op]
+                return blk.val_node[n] - data[op] >= bigm * (
+                    1 - srm.select_operator[n, op]
+                )
+
+            # v_n = c_n if the constant is selected (c_n is unconstrained otherwise)
+            @self.Constraint(srm.nodes_set)
+            def constant_upper_bound_constraint(blk, n):
+                bigm = srm.var_bounds["ub"] - srm.constant_bounds["lb"]
+                return blk.val_node[n] - srm.constant_val[n] <= bigm * (
+                    1 - srm.select_operator[n, "cst"]
+                )
+
+            @self.Constraint(srm.nodes_set)
+            def constant_lower_bound_constraint(blk, n):
+                bigm = srm.var_bounds["lb"] - srm.constant_bounds["ub"]
+                return blk.val_node[n] - srm.constant_val[n] >= bigm * (
+                    1 - srm.select_operator[n, "cst"]
+                )
 
         for op in srm.operators_set:
             # Get binary variables corresponding to the opeartor
             # and save them in a dictionary. Here, the keys are node
             # numbers and the values are Var objects.
             op_bin_vars = {n: srm.select_operator[n, op] for n in srm.nodes_set}
+            op_block = BIGM_OPERATORS[op]
+
+            if srm.exp_log_eval == "cs_klb" and op == "exp":
+                op_block = ExpCsKlbOperator
+
+            if srm.exp_log_eval == "cs_klb" and op == "log":
+                op_block = LogCsKlbOperator
+
             setattr(
                 self,
                 op + "_operator",
-                BIGM_OPERATORS[op](val_node=self.val_node, op_bin_var=op_bin_vars),
+                op_block(val_node=self.val_node, op_bin_var=op_bin_vars),
             )
 
         self.residual = pyo.Var(doc="Residual value for the sample")
@@ -592,8 +744,10 @@ class BigmSampleBlockData(BlockData):
         """Compares the node values obtained from the model and manual calculation"""
         srm = self.symbolic_regression_model
         data = srm.input_data_ref.loc[self.index()]
+        # The constant counts only if it is selected: with operands_eval klb and cs, c_n is free
+        # at the nodes without a constant (with fgs, it is zero there)
         true_value = {
-            n: srm.constant_val[n].value
+            n: srm.constant_val[n].value * srm.select_operator[n, "cst"].value
             + sum(
                 data[op] * srm.select_operator[n, op].value
                 for op in srm.operands_set
