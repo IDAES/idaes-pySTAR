@@ -8,10 +8,13 @@ def mccormick_envelopes(
     x: pyo.Var,
     y: pyo.Var,
     disjunct_var: pyo.Var | None = None,
+    x_bounds: tuple | None = None,
+    y_bounds: tuple | None = None,
 ):
     # z = x * y
-    xlb, xub = x.lb, x.ub
-    ylb, yub = y.lb, y.ub
+    # x_bounds, y_bounds: intervals of x and y when the disjunct is selected (default: bounds of x and y)
+    xlb, xub = x_bounds if x_bounds is not None else (x.lb, x.ub)
+    ylb, yub = y_bounds if y_bounds is not None else (y.lb, y.ub)
     zlb, zub = (
         z.lb,
         z.ub,
@@ -75,10 +78,13 @@ def mccormick_envelopes_aux(
     x: pyo.Var,
     y: pyo.Var,
     disjunct_var: pyo.Var | None = None,
+    x_bounds: tuple | None = None,
+    y_bounds: tuple | None = None,
 ):
     # z = x * y
-    xlb, xub = x.lb, x.ub
-    ylb, yub = y.lb, y.ub
+    # x_bounds, y_bounds: intervals of x and y when the disjunct is selected (default: bounds of x and y)
+    xlb, xub = x_bounds if x_bounds is not None else (x.lb, x.ub)
+    ylb, yub = y_bounds if y_bounds is not None else (y.lb, y.ub)
     zlb, zub = (
         z.lb,
         z.ub,

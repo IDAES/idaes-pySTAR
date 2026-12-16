@@ -58,10 +58,7 @@ class BaseOperatorData(BlockData):
             # Declare an auxiliary variable (ranging between 0 and 1) for operators with singularity issue
             self.aux_var_right = Var(
                 doc="Auxiliary variable for the right child",
-                bounds=(
-                    (eps if lb < eps else min(lb, 1)),
-                    max(1, ub),
-                ),  # Ensure that the RHS is strictly positive
+                bounds=(max(eps, lb), ub),  # Selected state: argument >= eps; the inactive state (1) is added after FBBT
             )
 
             # Ensure that aux_var_right = (val_right_node if bin_var = 1 else 1)
@@ -220,6 +217,8 @@ class MultOperatorData(BaseOperatorData):
         self.evaluate_val_node = Constraint(
             expr=self.val_node == self.val_left_node * self.val_right_node
         )
+        # Save the intervals of the factors for relaxation
+        self._tightened_interval = (self.val_left_node.bounds, self.val_right_node.bounds)
         self.add_bound_constraints()
         self.widen_bounds_to_include_zero()
 
@@ -235,6 +234,8 @@ class MultOperatorData(BaseOperatorData):
             x=self.val_left_node,
             y=self.val_right_node,
             disjunct_var=self._bin_var_ref,
+            x_bounds=self._tightened_interval[0],
+            y_bounds=self._tightened_interval[1],
         )
 
     @staticmethod
@@ -254,6 +255,9 @@ class DivOperatorData(BaseOperatorData):
             expr=self.val_node * self.aux_var_right == self.val_left_node
         )
         fbbt(self.evaluate_val_node)
+        # Save the tightened intervals of the denominator and the quotient for relaxation
+        self._tightened_interval = self.aux_var_right.bounds
+        self._val_node_interval = self.val_node.bounds
         self.add_bound_constraints() # use the tightest bounds, i.e. those found by fbbt
         self.widen_bounds_to_include_zero()
 
@@ -269,6 +273,8 @@ class DivOperatorData(BaseOperatorData):
             x=self.val_node,
             y=self.aux_var_right,
             disjunct_var=self._bin_var_ref,
+            x_bounds=self._val_node_interval,
+            y_bounds=self._tightened_interval,
         )
 
     @staticmethod
@@ -378,9 +384,13 @@ class ExpOperatorData(BaseOperatorData):
     _is_unary_operator = True
 
     def build_operator_model(self):
-        # Update the domain of variables
-        ub_val_node = self.val_node.ub
-        ub_val_right_node = self.val_right_node.ub
+        # If the operator is not chosen, then val_right_node = 0,
+        # exp(val_right_node) = 1. So, we add (bin_var - 1) to make the
+        # expression evaluate to zero.
+        # Built first, so that it exists if the domain is infeasible.
+        self.evaluate_val_node = Constraint(
+            expr=self.val_node == pyo.exp(self.val_right_node) + self._bin_var_ref - 1
+        )
 
         if self.val_node.ub <= 0:
             raise InfeasibleConstraintException(
@@ -400,13 +410,19 @@ class ExpOperatorData(BaseOperatorData):
             )
         )
 
-        # If the operator is not chosen, then val_right_node = 0,
-        # exp(val_right_node) = 1. So, we add (bin_var - 1) to make the
-        # expression evaluate to zero.
-        self.evaluate_val_node = Constraint(
-            expr=self.val_node == pyo.exp(self.val_right_node) + self._bin_var_ref - 1
-        )
         fbbt(self.evaluate_val_node)
+
+        # If exp is selected: the argument is at most log of the output upper bound
+        ub_val_right_node = min(self.val_right_node.ub, pyo.log(self.val_node.ub))
+        if ub_val_right_node < self.val_right_node.lb:
+            raise InfeasibleConstraintException(
+                "The exponential argument interval is empty."
+            )
+        self.val_right_node.setub(ub_val_right_node)
+        
+        # If exp is selected: the output is at least exp of the argument lower bound
+        self.val_node.setlb(max(self.val_node.lb, pyo.exp(self.val_right_node.lb)))
+        
         # Save the tightened interval for relaxation
         self._tightened_interval = self.val_right_node.bounds
 
