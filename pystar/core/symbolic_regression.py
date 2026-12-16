@@ -11,6 +11,7 @@ from pyomo.environ import Var, Constraint
 from pystar.core.bigm_operators import BigmSampleBlock, BigmSampleBlockData
 from pystar.core.expression_tree import ExpressionTree
 from pystar.core.hull_operators import BaseOperatorData, HullSampleBlock
+from pystar.core.relaxations import outer_approximation
 
 LOGGER = logging.getLogger(__name__)
 SUPPORTED_UNARY_OPS = ["square", "sqrt", "log", "exp"]
@@ -45,6 +46,11 @@ class SymbolicRegressionModel(pyo.ConcreteModel):
         constant_bounds: tuple = (-100, 100),
         eps: float = 1e-4,
         model_type: str = "bigm",
+        mdl_version: str = "fgs",
+        operands_eval: Optional[str] = None,
+        tree_topology: Optional[str] = None,
+        constant_rules: Optional[str] = None,
+        exp_log_eval: Optional[str] = None,
         **kwds,
     ):
         super().__init__(*args, **kwds)
@@ -52,6 +58,69 @@ class SymbolicRegressionModel(pyo.ConcreteModel):
         # Perform input data checks
         if tree_depth < 2:
             raise ValueError(f"tree_depth must be >= 2. Received {tree_depth}.")
+
+        # All modeling options of one formulation: fgs (Fardis, Gooty and Sahinidis, default), klb
+        # (Kim, Leyffer and Balaprakash, 2023) or cs (Cozad and Sahinidis, 2018). With fgs, the
+        # individual options below, if given, replace those of fgs (e.g. for ablations); with klb
+        # and cs they cannot be given. Cuts are not included (add_klb_cuts, add_cs_cuts)
+        if mdl_version not in ("fgs", "klb", "cs"):
+            raise ValueError(f"mdl_version: {mdl_version} is not recognized.")
+
+        if mdl_version == "fgs":
+            operands_eval = operands_eval or "fgs"
+            tree_topology = tree_topology or "fgs"
+            constant_rules = constant_rules or "fgs"
+            exp_log_eval = exp_log_eval or "fgs"
+
+        if mdl_version in ("klb", "cs"):
+            modeling_options = {
+                "operands_eval": operands_eval,
+                "tree_topology": tree_topology,
+                "constant_rules": constant_rules,
+                "exp_log_eval": exp_log_eval,
+            }
+            given = [key for key, val in modeling_options.items() if val is not None]
+            if given:
+                raise ValueError(
+                    f"mdl_version {mdl_version} sets all modeling options, so {given} "
+                    "cannot also be given."
+                )
+            operands_eval = tree_topology = constant_rules = mdl_version
+            exp_log_eval = "cs_klb"
+        self.mdl_version = mdl_version
+
+        # Value-defining constraints of the operands: fgs (Fardis, Gooty and Sahinidis, default),
+        # klb (Kim, Leyffer and Balaprakash, 2023) or cs (Cozad and Sahinidis, 2018)
+        if operands_eval not in ("fgs", "klb", "cs"):
+            raise ValueError(f"operands_eval: {operands_eval} is not recognized.")
+        if operands_eval != "fgs" and model_type != "bigm":
+            raise ValueError(
+                "operands_eval klb and cs are supported only with model_type bigm."
+            )
+        self.operands_eval = operands_eval
+
+        # Tree-defining constraints: fgs (Fardis, Gooty and Sahinidis, default), klb (Kim,
+        # Leyffer and Balaprakash, 2023) or cs (Cozad and Sahinidis, 2018). klb and cs have no
+        # node activation variables delta_n, so select_node is the expression sum_o y[n, o]
+        if tree_topology not in ("fgs", "klb", "cs"):
+            raise ValueError(f"tree_topology: {tree_topology} is not recognized.")
+        self.tree_topology = tree_topology
+
+        # Constraints that remove redundant manipulations of constants: fgs (Fardis, Gooty and
+        # Sahinidis, default), klb (Kim, Leyffer and Balaprakash, 2023), cs (Cozad and
+        # Sahinidis, 2018) or none
+        if constant_rules not in ("fgs", "klb", "cs", "none"):
+            raise ValueError(f"constant_rules: {constant_rules} is not recognized.")
+        self.constant_rules = constant_rules
+
+        # Value-defining constraints of exp and log: fgs (Fardis, Gooty and Sahinidis, default)
+        # or cs_klb (Cozad and Sahinidis, 2018, same in the code of Kim, Leyffer and
+        # Balaprakash, 2023)
+        if exp_log_eval not in ("fgs", "cs_klb"):
+            raise ValueError(f"exp_log_eval: {exp_log_eval} is not recognized.")
+        if exp_log_eval != "fgs" and model_type != "bigm":
+            raise ValueError("exp_log_eval cs_klb is supported only with model_type bigm.")
+        self.exp_log_eval = exp_log_eval
 
         # Check if the received operators are supported or not
         if operators is None:
@@ -172,13 +241,14 @@ class SymbolicRegressionModel(pyo.ConcreteModel):
         """Builds constraints that return a valid expression tree"""
         # Define variables
         # pylint: disable = attribute-defined-outside-init, not-an-iterable
-        self.select_node = Var(
-            self.nodes_set,
-            domain=pyo.Binary,
-            doc="If 1, an operator/operator is assigned to the node",
-        )
+        if self.tree_topology == "fgs":
+            self.select_node = Var(
+                self.nodes_set,
+                domain=pyo.Binary,
+                doc="If 1, an operator/operator is assigned to the node",
+            )
 
-        self.select_node[1].fix(1)  # Ensure that the root node is active
+            self.select_node[1].fix(1)  # Ensure that the root node is active
 
         self.select_operator = Var(
             self.nodes_set,
@@ -193,48 +263,179 @@ class SymbolicRegressionModel(pyo.ConcreteModel):
             for op in self.operators_set:
                 self.select_operator[n, op].fix(0)
 
-        # Constant must only be present in the left node (i.e., even-numbered nodes) or root node
-        LOGGER.info("Fixing select_operator[2 n + 1, cst] variables to zero.")
-        for n in self.non_terminal_nodes_set:
-            self.select_operator[2 * n + 1, "cst"].fix(0)
+        if self.constant_rules == "fgs":
+            # Fardis, Gooty and Sahinidis: constant must only be present in the left node
+            # (i.e., even-numbered nodes) or root node
+            LOGGER.info("Fixing select_operator[2 n + 1, cst] variables to zero.")
+            for n in self.non_terminal_nodes_set:
+                self.select_operator[2 * n + 1, "cst"].fix(0)
+
+        if self.constant_rules in ("klb", "cs"):
+            # Kim, Leyffer and Balaprakash (2023), also applied to the Cozad and
+            # Sahinidis (2018) rules in their code: no operation of two constants
+            @self.Constraint(self.non_terminal_nodes_set)
+            def constant_rule_siblings(blk, n):
+                return (
+                    blk.select_operator[2 * n, "cst"]
+                    + blk.select_operator[2 * n + 1, "cst"]
+                    <= 1
+                )
+
+        if self.constant_rules == "klb":
+            # Kim, Leyffer and Balaprakash (2023)
+            # A constant at a right child only if the parent is sum or mult
+            @self.Constraint(self.non_terminal_nodes_set)
+            def constant_rule_right_child(blk, n):
+                return blk.select_operator[2 * n + 1, "cst"] <= sum(
+                    blk.select_operator[n, op]
+                    for op in ("sum", "mult")
+                    if op in self.binary_operators_set
+                )
+
+        if self.constant_rules == "cs":
+            # Cozad and Sahinidis (2018), as in the code of Kim, Leyffer and Balaprakash (2023)
+            # No unary operation of a constant
+            @self.Constraint(self.non_terminal_nodes_set)
+            def constant_rule_unary(blk, n):
+                return (
+                    blk.select_operator[2 * n + 1, "cst"]
+                    + sum(blk.select_operator[n, op] for op in self.unary_operators_set)
+                    <= 1
+                )
+
+            # No x - cst and no x / cst
+            @self.Constraint(
+                self.non_terminal_nodes_set,
+                [op for op in ("diff", "div") if op in self.binary_operators_set],
+            )
+            def constant_rule_right_child(blk, n, op):
+                return (
+                    blk.select_operator[2 * n + 1, "cst"] + blk.select_operator[n, op]
+                    <= 1
+                )
 
         # Begin constructing essential constraints
-        # If a node is active, then either an operator or an operand
-        # must be chosen
-        @self.Constraint(self.nodes_set)
-        def active_node_active_operator(blk, n):
-            return blk.select_node[n] == sum(
-                blk.select_operator[n, op] for op in self.collective_operator_set
-            )
+        if self.tree_topology == "fgs":
+            # Fardis, Gooty and Sahinidis
+            # If a node is active, then either an operator or an operand
+            # must be chosen
+            @self.Constraint(self.nodes_set)
+            def active_node_active_operator(blk, n):
+                return blk.select_node[n] == sum(
+                    blk.select_operator[n, op] for op in self.collective_operator_set
+                )
 
-        # If a binary or unary operator is chosen, then right child must be present
-        @self.Constraint(self.non_terminal_nodes_set)
-        def right_child_presence(blk, n):
-            return blk.select_node[2 * n + 1] == sum(
-                blk.select_operator[n, op] for op in self.operators_set
-            )
+            # If a binary or unary operator is chosen, then right child must be present
+            @self.Constraint(self.non_terminal_nodes_set)
+            def right_child_presence(blk, n):
+                return blk.select_node[2 * n + 1] == sum(
+                    blk.select_operator[n, op] for op in self.operators_set
+                )
 
-        # If a binary operator is chosen, then left child must be present
-        @self.Constraint(self.non_terminal_nodes_set)
-        def left_child_presence(blk, n):
-            return blk.select_node[2 * n] == sum(
-                blk.select_operator[n, op] for op in self.binary_operators_set
-            )
+            # If a binary operator is chosen, then left child must be present
+            @self.Constraint(self.non_terminal_nodes_set)
+            def left_child_presence(blk, n):
+                return blk.select_node[2 * n] == sum(
+                    blk.select_operator[n, op] for op in self.binary_operators_set
+                )
 
-        # Set constant value to zero, if constant operator is not selected
+        if self.tree_topology == "klb":
+            # Kim, Leyffer and Balaprakash (2023), without the constraint that the tree has at
+            # least one predictor. A node is active if an operator or operand is chosen
+            @self.Expression(self.nodes_set)
+            def select_node(blk, n):
+                return sum(
+                    blk.select_operator[n, op] for op in self.collective_operator_set
+                )
+
+            # At most one operator or operand at each node, and exactly one at the root node
+            # (the root node is active)
+            @self.Constraint(self.nodes_set)
+            def active_node_active_operator(blk, n):
+                if n == 1:
+                    return blk.select_node[n] == 1
+                return blk.select_node[n] <= 1
+
+            # The right child is active if and only if a binary or unary operator is chosen
+            @self.Constraint(self.non_terminal_nodes_set)
+            def right_child_presence(blk, n):
+                return blk.select_node[2 * n + 1] == sum(
+                    blk.select_operator[n, op] for op in self.operators_set
+                )
+
+            # The left child is active if and only if a binary operator is chosen
+            @self.Constraint(self.non_terminal_nodes_set)
+            def left_child_presence(blk, n):
+                return blk.select_node[2 * n] == sum(
+                    blk.select_operator[n, op] for op in self.binary_operators_set
+                )
+
+        if self.tree_topology == "cs":
+            # Cozad and Sahinidis (2018), without the constraint that the tree has at least one
+            # predictor. A node is active if an operator or operand is chosen
+            @self.Expression(self.nodes_set)
+            def select_node(blk, n):
+                return sum(
+                    blk.select_operator[n, op] for op in self.collective_operator_set
+                )
+
+            # At most one operator or operand at each node (CS.1d), and exactly one at the root
+            # node (the root node is active)
+            @self.Constraint(self.nodes_set)
+            def active_node_active_operator(blk, n):
+                if n == 1:
+                    return blk.select_node[n] == 1
+                return blk.select_node[n] <= 1
+
+            # If a binary or unary operator is chosen, then the right child is active (CS.1e)
+            @self.Constraint(self.non_terminal_nodes_set)
+            def right_child_presence(blk, n):
+                return (
+                    sum(blk.select_operator[n, op] for op in self.operators_set)
+                    <= blk.select_node[2 * n + 1]
+                )
+
+            # If a binary operator is chosen, then the left child is active (CS.1f)
+            @self.Constraint(self.non_terminal_nodes_set)
+            def left_child_presence(blk, n):
+                return (
+                    sum(blk.select_operator[n, op] for op in self.binary_operators_set)
+                    <= blk.select_node[2 * n]
+                )
+
+            # If an operand is chosen, then the right child is inactive (CS.1h)
+            @self.Constraint(self.non_terminal_nodes_set)
+            def right_child_absence(blk, n):
+                return (
+                    sum(blk.select_operator[n, op] for op in self.operands_set)
+                    <= 1 - blk.select_node[2 * n + 1]
+                )
+
+            # If a unary operator or an operand is chosen, then the left child is inactive (CS.1g)
+            @self.Constraint(self.non_terminal_nodes_set)
+            def left_child_absence(blk, n):
+                return (
+                    sum(
+                        blk.select_operator[n, op]
+                        for op in self.unary_operators_set | self.operands_set
+                    )
+                    <= 1 - blk.select_node[2 * n]
+                )
+
+        # Set constant value to zero, if constant operator is not selected (fgs). With klb
+        # and cs, the constant is only bounded
+        cst_bin_var = {
+            n: (self.select_operator[n, "cst"] if self.operands_eval == "fgs" else 1)
+            for n in self.nodes_set
+        }
+
         @self.Constraint(self.nodes_set)
         def constant_lb_con(blk, n):
-            return (
-                blk.constant_bounds["lb"] * blk.select_operator[n, "cst"]
-                <= blk.constant_val[n]
-            )
+            return blk.constant_bounds["lb"] * cst_bin_var[n] <= blk.constant_val[n]
 
         @self.Constraint(self.nodes_set)
         def constant_ub_con(blk, n):
-            return (
-                blk.constant_val[n]
-                <= blk.constant_bounds["ub"] * blk.select_operator[n, "cst"]
-            )
+            return blk.constant_val[n] <= blk.constant_bounds["ub"] * cst_bin_var[n]
 
         # The variables and constraints in this block help in avoiding solutions
         # where the constant values are near-zero.
@@ -882,6 +1083,91 @@ class SymbolicRegressionModel(pyo.ConcreteModel):
             use_unit_bound=use_unit_bound
         )
 
+    def add_klb_cuts(
+        self,
+        use_unit_bound: bool = True,
+        redundancy: bool = True,
+        symmetry: bool = True,
+        version: str = "klb",
+    ):
+        """
+        Adds the optional constraints of Kim, Leyffer and Balaprakash (2023) unchanged, as in their
+        code (MINLP.jl, formulation Imp): redundancy=True and symmetry=True is their Imp-F, only
+        redundancy Imp-R, only symmetry Imp-S. Their constant rules, also part of Imp-R, are the
+        option constant_rules="klb" of the model. Their constraints have right-hand side 1, so
+        use_unit_bound must be True.
+        version="cs": the optional constraints of Cozad and Sahinidis (2018) in the code of Kim,
+        Leyffer and Balaprakash (formulation Coz), i.e. the same without the associativity
+        constraints (constant rules: constant_rules="cs"). Also add_cs_cuts.
+        """
+        if not use_unit_bound:
+            raise ValueError("The cuts of Kim, Leyffer and Balaprakash (2023) have rhs 1.")
+        if version not in ("klb", "cs"):
+            raise ValueError(f"version: {version} is not recognized.")
+
+        if redundancy:
+            # No exp(log(x)) and no log(exp(x))
+            if {"exp", "log"}.issubset(self.unary_operators_set):
+
+                @self.Constraint(self.pre_non_terminal_nodes_set)
+                def klb_redundant_exp_log(blk, n):
+                    return (
+                        blk.select_operator[n, "exp"]
+                        + blk.select_operator[2 * n + 1, "log"]
+                        <= 1
+                    )
+
+                @self.Constraint(self.pre_non_terminal_nodes_set)
+                def klb_redundant_log_exp(blk, n):
+                    return (
+                        blk.select_operator[n, "log"]
+                        + blk.select_operator[2 * n + 1, "exp"]
+                        <= 1
+                    )
+
+        if redundancy and version == "klb":
+            # Associativity: no A + (C - B) (kept: A - (B - C)) and no A * (C / B) (kept: A / (B / C))
+            assoc_pairs = [
+                pair
+                for pair in [("sum", "diff"), ("mult", "div")]
+                if set(pair).issubset(self.binary_operators_set)
+            ]
+
+            @self.Constraint(self.pre_non_terminal_nodes_set, assoc_pairs)
+            def klb_redundant_associative_operations(blk, n, op_1, op_2):
+                return (
+                    blk.select_operator[n, op_1] + blk.select_operator[2 * n + 1, op_2]
+                    <= 1
+                )
+
+        if symmetry:
+            # Left child >= right child of + and * at the first data point
+            if self.model_type != "bigm":
+                raise ValueError("add_klb_cuts with symmetry is supported only with model_type bigm.")
+            val_node = self.samples[self.input_data_ref.iloc[0].name].val_node
+            vlb, vub = self.var_bounds["lb"], self.var_bounds["ub"]
+            symmetric_operators = [
+                op for op in ["sum", "mult"] if op in self.binary_operators_set
+            ]
+
+            @self.Constraint(self.non_terminal_nodes_set)
+            def klb_symmetry_breaking(blk, n):
+                return val_node[2 * n] - val_node[2 * n + 1] >= (vlb - vub) * (
+                    1 - sum(blk.select_operator[n, op] for op in symmetric_operators)
+                )
+
+    def add_cs_cuts(
+        self, use_unit_bound: bool = True, redundancy: bool = True, symmetry: bool = True
+    ):
+        """Optional constraints of Cozad and Sahinidis (2018) as in the code of Kim, Leyffer and
+        Balaprakash (2023): add_klb_cuts with version="cs" (Coz-F, Coz-R, Coz-S)"""
+        self.add_klb_cuts(
+            use_unit_bound=use_unit_bound,
+            redundancy=redundancy,
+            symmetry=symmetry,
+            version="cs",
+        )
+
     def add_implication_cuts(self, use_unit_bound: bool = False):
         """
         Adds cuts to avoid certain combinations of operators based on the input data
@@ -1060,12 +1346,14 @@ class SymbolicRegressionModel(pyo.ConcreteModel):
 
     def relax_integrality_constraints(self):
         """Relaxes integrality requirement on all binary variables"""
-        self.select_node.domain = pyo.UnitInterval
+        if self.tree_topology == "fgs":  # klb and cs have no variables select_node
+            self.select_node.domain = pyo.UnitInterval
         self.select_operator.domain = pyo.UnitInterval
 
     def add_integrality_constraints(self):
         """Adds integrality requirement on node and operator variables"""
-        self.select_node.domain = pyo.Binary
+        if self.tree_topology == "fgs":  # klb and cs have no variables select_node
+            self.select_node.domain = pyo.Binary
         self.select_operator.domain = pyo.Binary
 
     def relax_nonconvex_constraints(self):
@@ -1080,6 +1368,29 @@ class SymbolicRegressionModel(pyo.ConcreteModel):
         for blk in self.component_data_objects(pyo.Block):
             if isinstance(blk, BaseOperatorData):
                 blk.construct_convex_relaxation()
+
+        # Relax log_sse = n * log(aux_var_sse / n) of the regularized objectives (bic, aic, ...)
+        if isinstance(self.find_component("compute_log_sse_value"), Constraint):
+            self._relax_log_sse()
+
+    def _relax_log_sse(self):
+        """Replaces log_sse = n * log(aux_var_sse / n) with its secant, a linear underestimator
+        of the concave log over the bounds of aux_var_sse. log_sse is minimized, so the
+        tangents (overestimators) do not affect the relaxation and are omitted"""
+        num_data_pts = self.num_data_pts
+        self.compute_log_sse_value.deactivate()
+        self.log_sse_relaxation = pyo.Block()
+        outer_approximation(
+            blk=self.log_sse_relaxation,
+            x=self.aux_var_sse,
+            y=self.log_sse,
+            func=lambda x: num_data_pts * math.log(x / num_data_pts),
+            derivative=lambda x: num_data_pts / x,
+            inverse=lambda y: num_data_pts * math.exp(y / num_data_pts),
+            func_type="concave",
+            num_tangents=0,
+            x_interval=(pyo.value(self.aux_var_sse.lb), pyo.value(self.aux_var_sse.ub)),
+        )
 
     def get_selected_operators(self):
         """
