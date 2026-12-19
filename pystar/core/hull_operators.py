@@ -250,6 +250,10 @@ class DivOperatorData(BaseOperatorData):
 
         self.val_right_node.setlb(max(0, self.val_right_node.lb))
 
+        # Denominator >= sqrt(eps) when selected, as |v_{i,2n+1}| >= sqrt(eps) in the big-M model
+        sqrt_eps = pyo.value(self.symbolic_regression_model.eps_value) ** 0.5
+        self.aux_var_right.setlb(max(sqrt_eps, self.aux_var_right.lb))
+
         self.evaluate_val_node = Constraint(
             expr=self.val_node * self.aux_var_right == self.val_left_node
         )
