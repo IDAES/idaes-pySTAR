@@ -485,7 +485,7 @@ class SymbolicRegressionModel(pyo.ConcreteModel):
             def neg_upper_bound_con(_, n):
                 return (
                     blk.neg_constant_val[n]
-                    <= self.constant_bounds["ub"] * blk.select_neg_val[n]
+                    <= -self.constant_bounds["lb"] * blk.select_neg_val[n]
                 )
 
         self.non_zero_constant_value_blk.deactivate()
