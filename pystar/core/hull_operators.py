@@ -11,7 +11,7 @@ import pyomo.environ as pyo
 from pyomo.contrib.fbbt.fbbt import fbbt
 from pyomo.common.errors import InfeasibleConstraintException
 
-from pystar.core.relaxations import mccormick_envelopes, mccormick_envelopes_aux, outer_approximation
+from pystar.core.relaxations import mccormick_envelopes, outer_approximation
 
 LOGGER = logging.getLogger(__name__)
 
@@ -245,24 +245,65 @@ class MultOperatorData(BaseOperatorData):
 
 @declare_custom_block("DivOperator", rule="build")
 class DivOperatorData(BaseOperatorData):
-    _define_aux_var_right = True
+
+    @property
+    def _define_aux_var_right(self):
+        # The auxiliary variable mu = v_{i,2n+1} + 1 - y is used only by the positive formulation
+        return self.symbolic_regression_model.denominator_sign == "positive"
 
     def build_operator_model(self):
+        srm = self.symbolic_regression_model
+        bin_var = self._bin_var_ref
+        sqrt_eps = pyo.value(srm.eps_value) ** 0.5
 
-        self.val_right_node.setlb(max(0, self.val_right_node.lb))
-
-        # Denominator >= sqrt(eps) when selected, as |v_{i,2n+1}| >= sqrt(eps) in the big-M model
-        sqrt_eps = pyo.value(self.symbolic_regression_model.eps_value) ** 0.5
-        self.aux_var_right.setlb(max(sqrt_eps, self.aux_var_right.lb))
+        if self._define_aux_var_right:
+            self.val_right_node.setlb(max(0, self.val_right_node.lb))
+            denominator = self.aux_var_right
+        else:
+            denominator = self.val_right_node
 
         self.evaluate_val_node = Constraint(
-            expr=self.val_node * self.aux_var_right == self.val_left_node
+            expr=self.val_node * denominator == self.val_left_node
         )
+
+        # When only one sign is possible, enforce |denominator| >= sqrt(eps) before FBBT
+        if denominator.lb > -sqrt_eps:
+            denominator.setlb(max(sqrt_eps, denominator.lb))
+        elif denominator.ub < sqrt_eps:
+            denominator.setub(min(-sqrt_eps, denominator.ub))
+
+        if denominator.lb > denominator.ub:
+            raise InfeasibleConstraintException("The denominator interval is empty.")
+
         fbbt(self.evaluate_val_node)
         # Save the tightened intervals of the denominator and the quotient for relaxation
-        self._tightened_interval = self.aux_var_right.bounds
+        self._tightened_interval = denominator.bounds
         self._val_node_interval = self.val_node.bounds
-        self.add_bound_constraints() # use the tightest bounds, i.e. those found by fbbt
+
+        if srm.denominator_sign == "nonzero":
+            self.denominator_domain = Constraint(
+                expr=denominator**2 >= bin_var - 1 + srm.eps_value
+            )
+
+        elif srm.denominator_sign == "consistent_among_samples":
+            n = bin_var.index()[0]
+            sign_pos = srm.select_div_sign[n, "pos"]
+            sign_neg = srm.select_div_sign[n, "neg"]
+            lb, ub = denominator.bounds
+
+            if lb >= sqrt_eps:
+                sign_neg.fix(0)
+            elif ub <= -sqrt_eps:
+                sign_pos.fix(0)
+            else:
+                self.denominator_lb_con = Constraint(
+                    expr=sqrt_eps * sign_pos + lb * sign_neg <= denominator
+                )
+                self.denominator_ub_con = Constraint(
+                    expr=denominator <= ub * sign_pos - sqrt_eps * sign_neg
+                )
+
+        self.add_bound_constraints()
         self.widen_bounds_to_include_zero()
 
     def construct_convex_relaxation(self):
@@ -271,11 +312,15 @@ class DivOperatorData(BaseOperatorData):
         
         self.evaluate_val_node.deactivate()
 
-        mccormick_envelopes_aux(
+        if self.symbolic_regression_model.denominator_sign == "nonzero":
+            self.denominator_domain.deactivate()
+
+        # For positive division, aux_var_right - 1 + bin_var equals val_right_node
+        mccormick_envelopes(
             blk=self,
             z=self.val_left_node,
             x=self.val_node,
-            y=self.aux_var_right,
+            y=self.val_right_node,
             disjunct_var=self._bin_var_ref,
             x_bounds=self._val_node_interval,
             y_bounds=self._tightened_interval,

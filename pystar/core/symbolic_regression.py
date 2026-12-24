@@ -51,6 +51,7 @@ class SymbolicRegressionModel(pyo.ConcreteModel):
         tree_topology: Optional[str] = None,
         constant_rules: Optional[str] = None,
         exp_log_eval: Optional[str] = None,
+        denominator_sign: str = "nonzero",
         **kwds,
     ):
         super().__init__(*args, **kwds)
@@ -122,6 +123,17 @@ class SymbolicRegressionModel(pyo.ConcreteModel):
             raise ValueError("exp_log_eval cs_klb is supported only with model_type bigm.")
         self.exp_log_eval = exp_log_eval
 
+        # Division requires |denominator| >= sqrt(eps). By default each sample can
+        # have either sign. The hull model also supports positive denominators
+        # or a common sign across all samples at each division node.
+        if denominator_sign not in ("nonzero", "positive", "consistent_among_samples"):
+            raise ValueError(f"denominator_sign: {denominator_sign} is not recognized.")
+        if denominator_sign != "nonzero" and model_type != "hull":
+            raise ValueError(
+                f"denominator_sign {denominator_sign} is supported only with model_type hull."
+            )
+        self.denominator_sign = denominator_sign
+
         # Check if the received operators are supported or not
         if operators is None:
             # If not specified, use all supported operators
@@ -142,6 +154,9 @@ class SymbolicRegressionModel(pyo.ConcreteModel):
                     binary_operators.append(op)
                 else:
                     raise ValueError(f"Operator {op} is not recognized!")
+
+        if "div" in binary_operators and not 0 < eps <= 1:
+            raise ValueError(f"Division requires 0 < eps <= 1. Received {eps}.")
 
         LOGGER.info(f"Using {unary_operators} unary operators.")
         LOGGER.info(f"Using {binary_operators} binary operators.")
@@ -213,6 +228,16 @@ class SymbolicRegressionModel(pyo.ConcreteModel):
         if model_type == "bigm":
             self.samples = BigmSampleBlock(self.input_data_ref.index.to_list())
         elif model_type == "hull":
+            if denominator_sign == "consistent_among_samples" and "div" in binary_operators:
+                # Sign of the denominator of division at node n, shared by all data points
+                self.select_div_sign = Var(
+                    self.non_terminal_nodes_set, ["pos", "neg"], domain=pyo.Binary
+                )
+                self.div_sign_assignment = Constraint(
+                    self.non_terminal_nodes_set,
+                    rule=lambda m, n: m.select_div_sign[n, "pos"] + m.select_div_sign[n, "neg"]
+                    == m.select_operator[n, "div"],
+                )
             self.samples = HullSampleBlock(self.input_data_ref.index.to_list())
         else:
             raise ValueError(f"model_type: {model_type} is not recognized.")
@@ -894,8 +919,8 @@ class SymbolicRegressionModel(pyo.ConcreteModel):
         exp(A) / exp(B) and exp(A - B) are equivalent, so remove former.
 
         square(A) * square(B) and square(A * B) are equivalent, so remove former.
-        square(A) / square(B) and square(A / B) are equivalent, so remove latter, because denominator is enforced to be positive in hull.
-        (when abs operator is added, we will prune the former for consistency.)
+        Prefer square(A) / square(B) over square(A / B). The replacement can violate
+        the denominator bound when abs(B) >= sqrt(eps) but square(B) < sqrt(eps).
 
         sqrt(A) * sqrt(B) and sqrt(A * B) are semi-equivalent, so remove former (non-dominant).
         sqrt(A) / sqrt(B) and sqrt(A / B) are semi-equivalent, so remove former (non-dominant).
@@ -1349,12 +1374,16 @@ class SymbolicRegressionModel(pyo.ConcreteModel):
         if self.tree_topology == "fgs":  # klb and cs have no variables select_node
             self.select_node.domain = pyo.UnitInterval
         self.select_operator.domain = pyo.UnitInterval
+        if hasattr(self, "select_div_sign"):
+            self.select_div_sign.domain = pyo.UnitInterval
 
     def add_integrality_constraints(self):
         """Adds integrality requirement on node and operator variables"""
         if self.tree_topology == "fgs":  # klb and cs have no variables select_node
             self.select_node.domain = pyo.Binary
         self.select_operator.domain = pyo.Binary
+        if hasattr(self, "select_div_sign"):
+            self.select_div_sign.domain = pyo.Binary
 
     def relax_nonconvex_constraints(self):
         """Convexifies all non-convex nonlinear constraints"""
@@ -1368,6 +1397,10 @@ class SymbolicRegressionModel(pyo.ConcreteModel):
         for blk in self.component_data_objects(pyo.Block):
             if isinstance(blk, BaseOperatorData):
                 blk.construct_convex_relaxation()
+
+        # Relax the shared sign binaries so that the PnP pool holds each tree once
+        if hasattr(self, "select_div_sign"):
+            self.select_div_sign.domain = pyo.UnitInterval
 
         # Relax log_sse = n * log(aux_var_sse / n) of the regularized objectives (bic, aic, ...)
         if isinstance(self.find_component("compute_log_sse_value"), Constraint):
